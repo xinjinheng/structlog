@@ -9,6 +9,7 @@ from __future__ import annotations
 from structlog import (
     contextvars,
     dev,
+    exception_handling,
     processors,
     stdlib,
     testing,
@@ -72,6 +73,7 @@ __all__ = [
     "configure_once",
     "contextvars",
     "dev",
+    "exception_handling",
     "getLogger",
     "get_config",
     "get_context",
