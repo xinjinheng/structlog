@@ -17,6 +17,7 @@ from typing import Any
 from structlog.exceptions import DropEvent
 
 from .typing import BindableLogger, Context, Processor, WrappedLogger
+from .exception_handling import ExceptionContextCollector
 
 
 if sys.version_info >= (3, 11):
@@ -54,10 +55,12 @@ class BoundLoggerBase:
         logger: WrappedLogger,
         processors: Iterable[Processor],
         context: Context,
+        exception_context_collector: ExceptionContextCollector | None = None,
     ):
         self._logger = logger
         self._processors = processors
         self._context = context
+        self._exception_context_collector = exception_context_collector or ExceptionContextCollector()
 
     def __repr__(self) -> str:
         return f"<{self.__class__.__name__}(context={self._context!r}, processors={self._processors!r})>"
@@ -79,6 +82,7 @@ class BoundLoggerBase:
             self._logger,
             self._processors,
             self._context.__class__(self._context, **new_values),
+            exception_context_collector=self._exception_context_collector,
         )
 
     def unbind(self, *keys: str) -> Self:
@@ -170,8 +174,20 @@ class BoundLoggerBase:
 
         if event is not None:
             event_dict["event"] = event
-        for proc in self._processors:
-            event_dict = proc(self._logger, method_name, event_dict)
+        try:
+            for proc in self._processors:
+                event_dict = proc(self._logger, method_name, event_dict)
+        except Exception as e:
+            # Add exception context to the event dict
+            exception_context = self._exception_context_collector.collect_context(e)
+            event_dict.update(exception_context)
+            
+            # Log the error with the original logger to ensure it gets recorded
+            error_msg = f"Error processing log event: {type(e).__name__}: {e}"
+            self._logger.error(error_msg, **event_dict)
+            
+            # Re-raise to allow higher-level handling
+            raise
 
         if isinstance(event_dict, (str, bytes, bytearray)):
             return (event_dict,), {}
@@ -224,6 +240,29 @@ class BoundLoggerBase:
             return getattr(self._logger, method_name)(*args, **kw)
         except DropEvent:
             return None
+        except Exception as e:
+            # If processing failed, try to log a minimal error message
+            try:
+                error_msg = f"Log processing failed: {type(e).__name__}: {e}"
+                # Use a minimal event dict for the error log
+                minimal_event = {
+                    "event": error_msg,
+                    "original_event": str(event),
+                    "logger": self._logger.name,
+                    "level": method_name,
+                    "error_type": type(e).__name__,
+                    "error_message": str(e),
+                }
+                # Add exception context
+                exception_context = self._exception_context_collector.collect_context(e)
+                minimal_event.update(exception_context)
+                
+                # Try to log with the original logger
+                self._logger.error(**minimal_event)
+            except Exception as log_error:
+                # If even logging the error fails, print to stderr as a last resort
+                print(f"CRITICAL: Failed to log error: {log_error}", file=sys.stderr)
+                print(f"Original error: {e}", file=sys.stderr)
 
 
 def get_context(bound_logger: BindableLogger) -> Context:

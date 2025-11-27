@@ -22,6 +22,7 @@ from .contextvars import merge_contextvars
 from .dev import ConsoleRenderer, _has_colors, set_exc_info
 from .processors import StackInfoRenderer, TimeStamper, add_log_level
 from .typing import BindableLogger, Context, Processor, WrappedLogger
+from .exception_handling import ExceptionHandler, wrap_processors_with_exception_handling, create_default_exception_handlers
 
 
 """
@@ -61,9 +62,7 @@ _BUILTIN_CACHE_LOGGER_ON_FIRST_USE = False
 
 
 class _Configuration:
-    """
-    Global defaults.
-    """
+    """Global defaults."""
 
     is_configured: bool = False
     default_processors: Iterable[Processor] = _BUILTIN_DEFAULT_PROCESSORS[:]
@@ -73,6 +72,9 @@ class _Configuration:
         _BUILTIN_DEFAULT_LOGGER_FACTORY
     )
     cache_logger_on_first_use: bool = _BUILTIN_CACHE_LOGGER_ON_FIRST_USE
+    enable_exception_handling: bool = False
+    exception_handlers: Iterable[ExceptionHandler] = ()
+    exception_fallback_processor: Processor | None = None
 
 
 _CONFIG = _Configuration()
@@ -112,8 +114,7 @@ def get_config() -> dict[str, Any]:
 
 
 def get_logger(*args: Any, **initial_values: Any) -> Any:
-    """
-    Convenience function that returns a logger according to configuration.
+    """Convenience function that returns a logger according to configuration.
 
     >>> from structlog import get_logger
     >>> log = get_logger(y=23)
@@ -140,7 +141,19 @@ def get_logger(*args: Any, **initial_values: Any) -> Any:
 
     .. versionadded:: 0.4.0 *args*
     """
-    return wrap_logger(None, logger_factory_args=args, **initial_values)
+    # Extract exception handling parameters from initial_values
+    enable_exception_handling = initial_values.pop('enable_exception_handling', None)
+    exception_handlers = initial_values.pop('exception_handlers', None)
+    exception_fallback_processor = initial_values.pop('exception_fallback_processor', None)
+    
+    return wrap_logger(
+        None,
+        logger_factory_args=args,
+        enable_exception_handling=enable_exception_handling,
+        exception_handlers=exception_handlers,
+        exception_fallback_processor=exception_fallback_processor,
+        **initial_values
+    )
 
 
 getLogger = get_logger  # noqa: N816
@@ -159,6 +172,9 @@ def wrap_logger(
     context_class: type[Context] | None = None,
     cache_logger_on_first_use: bool | None = None,
     logger_factory_args: Iterable[Any] | None = None,
+    enable_exception_handling: bool | None = None,
+    exception_handlers: Iterable[ExceptionHandler] | None = None,
+    exception_fallback_processor: Processor | None = None,
     **initial_values: Any,
 ) -> Any:
     """
@@ -180,6 +196,16 @@ def wrap_logger(
             Values that are passed unmodified as ``*logger_factory_args`` to
             the logger factory if not `None`.
 
+        enable_exception_handling:
+            Whether to enable exception handling for log processors.
+
+        exception_handlers:
+            List of exception handlers to use for processing exceptions.
+
+        exception_fallback_processor:
+            Fallback processor to use when a processor fails and no exception
+            handler can handle the exception.
+
     Returns:
         A proxy that creates a correctly configured bound logger when
         necessary.
@@ -196,6 +222,9 @@ def wrap_logger(
         cache_logger_on_first_use=cache_logger_on_first_use,
         initial_values=initial_values,
         logger_factory_args=logger_factory_args,
+        enable_exception_handling=enable_exception_handling,
+        exception_handlers=exception_handlers,
+        exception_fallback_processor=exception_fallback_processor,
     )
 
 
@@ -205,9 +234,11 @@ def configure(
     context_class: type[Context] | None = None,
     logger_factory: Callable[..., WrappedLogger] | None = None,
     cache_logger_on_first_use: bool | None = None,
+    enable_exception_handling: bool | None = None,
+    exception_handlers: Iterable[ExceptionHandler] | None = None,
+    exception_fallback_processor: Processor | None = None,
 ) -> None:
-    """
-    Configures the **global** defaults.
+    """Configures the **global** defaults.
 
     They are used if `wrap_logger` or `get_logger` are called without
     arguments.
@@ -240,6 +271,16 @@ def configure(
             that assembles one when it's first used. If this option is set to
             `True`, this assembled logger is cached. See `performance`.
 
+        enable_exception_handling:
+            Whether to enable exception handling for log processors.
+
+        exception_handlers:
+            List of exception handlers to use for processing exceptions.
+
+        exception_fallback_processor:
+            Fallback processor to use when a processor fails and no exception
+            handler can handle the exception.
+
     .. versionadded:: 0.3.0 *cache_logger_on_first_use*
     """
     _CONFIG.is_configured = True
@@ -254,6 +295,12 @@ def configure(
         _CONFIG.logger_factory = logger_factory
     if cache_logger_on_first_use is not None:
         _CONFIG.cache_logger_on_first_use = cache_logger_on_first_use
+    if enable_exception_handling is not None:
+        _CONFIG.enable_exception_handling = enable_exception_handling
+    if exception_handlers is not None:
+        _CONFIG.exception_handlers = exception_handlers
+    if exception_fallback_processor is not None:
+        _CONFIG.exception_fallback_processor = exception_fallback_processor
 
 
 def configure_once(
@@ -262,6 +309,9 @@ def configure_once(
     context_class: type[Context] | None = None,
     logger_factory: Callable[..., WrappedLogger] | None = None,
     cache_logger_on_first_use: bool | None = None,
+    enable_exception_handling: bool | None = None,
+    exception_handlers: Iterable[ExceptionHandler] | None = None,
+    exception_fallback_processor: Processor | None = None,
 ) -> None:
     """
     Configures if structlog isn't configured yet.
@@ -279,6 +329,9 @@ def configure_once(
             context_class=context_class,
             logger_factory=logger_factory,
             cache_logger_on_first_use=cache_logger_on_first_use,
+            enable_exception_handling=enable_exception_handling,
+            exception_handlers=exception_handlers,
+            exception_fallback_processor=exception_fallback_processor,
         )
     else:
         warnings.warn(
@@ -287,8 +340,7 @@ def configure_once(
 
 
 def reset_defaults() -> None:
-    """
-    Resets global default values to builtin defaults.
+    """Resets global default values to builtin defaults.
 
     `is_configured` starts returning `False` afterwards.
     """
@@ -298,6 +350,9 @@ def reset_defaults() -> None:
     _CONFIG.default_context_class = _BUILTIN_DEFAULT_CONTEXT_CLASS
     _CONFIG.logger_factory = _BUILTIN_DEFAULT_LOGGER_FACTORY
     _CONFIG.cache_logger_on_first_use = _BUILTIN_CACHE_LOGGER_ON_FIRST_USE
+    _CONFIG.enable_exception_handling = False
+    _CONFIG.exception_handlers = ()
+    _CONFIG.exception_fallback_processor = None
 
 
 class BoundLoggerLazyProxy:
@@ -313,6 +368,7 @@ class BoundLoggerLazyProxy:
     first usage.
 
     .. versionchanged:: 0.4.0 Added support for *logger_factory_args*.
+    .. versionadded:: 25.5.0 Added exception handling configuration options.
     """
 
     # fulfill BindableLogger protocol without carrying accidental state
@@ -329,6 +385,9 @@ class BoundLoggerLazyProxy:
         cache_logger_on_first_use: bool | None = None,
         initial_values: dict[str, Any] | None = None,
         logger_factory_args: Any = None,
+        enable_exception_handling: bool | None = None,
+        exception_handlers: Iterable[ExceptionHandler] | None = None,
+        exception_fallback_processor: Processor | None = None,
     ) -> None:
         self._logger = logger
         self._wrapper_class = wrapper_class
@@ -337,6 +396,9 @@ class BoundLoggerLazyProxy:
         self._cache_logger_on_first_use = cache_logger_on_first_use
         self._initial_values = initial_values or {}
         self._logger_factory_args = logger_factory_args or ()
+        self._enable_exception_handling = enable_exception_handling
+        self._exception_handlers = exception_handlers
+        self._exception_fallback_processor = exception_fallback_processor
 
     def __repr__(self) -> str:
         return (
@@ -348,9 +410,7 @@ class BoundLoggerLazyProxy:
         )
 
     def bind(self, **new_values: Any) -> BindableLogger:
-        """
-        Assemble a new BoundLogger from arguments and configuration.
-        """
+        """Assemble a new BoundLogger from arguments and configuration."""
         if self._context_class:
             ctx = self._context_class(self._initial_values)
         else:
@@ -364,6 +424,27 @@ class BoundLoggerLazyProxy:
             procs = _CONFIG.default_processors
         else:
             procs = self._processors
+
+        # Apply exception handling if enabled
+        enable_eh = self._enable_exception_handling
+        if enable_eh is None:
+            enable_eh = _CONFIG.enable_exception_handling
+        
+        if enable_eh:
+            exception_handlers = self._exception_handlers
+            if exception_handlers is None:
+                exception_handlers = _CONFIG.exception_handlers
+            
+            fallback_processor = self._exception_fallback_processor
+            if fallback_processor is None:
+                fallback_processor = _CONFIG.exception_fallback_processor
+            
+            # Wrap processors with exception handling
+            procs = wrap_processors_with_exception_handling(
+                procs,
+                exception_handlers=exception_handlers,
+                fallback_processor=fallback_processor,
+            )
 
         cls = self._wrapper_class or _CONFIG.default_wrapper_class
         # Looks like Protocols ignore definitions of __init__ so we have to
